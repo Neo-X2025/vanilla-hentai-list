@@ -200,6 +200,10 @@ body {
 }
 /* A padding sizer preserves the cover box before images load in Chrome 56. */
 .card-img-container::before { content: ""; display: block; padding-top: 142.222222%; }
+.cover-credit {
+    position: absolute; bottom: 0; left: 0; padding: 4px 6px;
+    background: rgba(0, 0, 0, 0.8); color: #fff; font-size: 0.75rem;
+}
 .card-img {
     position: absolute; top: 0; left: 0;
     width: 100%;

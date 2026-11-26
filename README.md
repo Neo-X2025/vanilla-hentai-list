@@ -34,16 +34,19 @@ visitors do not need it.
 
 ## Cover loading
 
-Covers use both [AniList](https://docs.anilist.co/) and
-[Shikimori](https://shikimori.io/api/doc/graphql). Each request batches up to **ten
-title searches**. The providers have independent queues and cooldowns, so one
-being slow, unavailable, or rate limited does not block the other.
+The cover index contains verified URLs for the catalogue. Browsers download those
+images directly from MyAnimeList, Anime News Network, and Shikimori in parallel.
+For new entries or failed URLs, [AniList](https://docs.anilist.co/) and
+[Shikimori](https://shikimori.io/api/doc/graphql) provide live search in batches of
+up to ten titles. Both services continue working on their own cooldown schedules.
 
 Every card in the current results is queued immediately. Visible cards load first,
 then nearby cards, then the remaining cards in the background. Loading continues
 without scrolling or other interaction. Scrolling and resizing update priorities,
-and at most six image downloads run together. Filtering cancels outdated API and
-image requests before starting the new results.
+and at most eight image downloads run together, with up to six on each host.
+When a host's slots are full, a verified URL on another host can start immediately.
+Slow alternate downloads give the preferred cover another chance after two seconds.
+Filtering cancels outdated API and image requests before starting the new results.
 
 Search checks original, English, native, and alternate titles. Up to three query
 variants handle punctuation, accents, and generic suffixes such as "The Animation".
@@ -75,6 +78,7 @@ images can be tried again.
 | `index.html` / `styles.css` | Page structure and responsive styles |
 | `app.js` | Filters, rendering, and batched cover loading |
 | `cover-search.js` | Provider queries, title matching, and poster URL validation |
+| `data-covers.js` | Verified cover URLs and catalogue references |
 | `data-vanilla.js` | Vanilla entries |
 | `data-neutral.js` | Neutral entries |
 | `data-avoid.js` | Avoid entries |
@@ -114,6 +118,11 @@ that all their images load without scrolling. The first isolates AniList; the
 second simulates an AniList outage and checks real Shikimori fallback and poster
 downloads. They need network access and are kept separate from CI.
 
+`npm run test:covers` checks every thumbnail in the real catalogue without
+scrolling. It reports how many covers the browser decoded, the time for visible
+and background covers, the hosts used, and any failures. Pass a deployed URL
+after `--` to audit the published page.
+
 To run the archived-browser check locally on Linux x64 with Python 3, `dpkg-deb`,
 and Xvfb installed:
 
@@ -135,6 +144,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for catalogue edits and pull requests.
 
 ## License and credits
 
-Source code is licensed under [0BSD](LICENSE). Cover metadata is supplied by
-[AniList](https://anilist.co/) and [Shikimori](https://shikimori.io/); external cover
-artwork belongs to its respective rights holders.
+Source code is licensed under [0BSD](LICENSE). The cover index uses references
+from the [Anime Offline Database release 2026-27](https://github.com/manami-project/anime-offline-database/releases/tag/2026-27)
+under its [ODbL 1.0 and DbCL 1.0 licenses](https://github.com/manami-project/anime-offline-database/blob/2026-27/LICENSE).
+Additional covers come from [Anime News Network](https://www.animenewsnetwork.com/encyclopedia/)
+and [Shikimori](https://shikimori.io/). [AniList](https://anilist.co/) also supplies
+live search results. External artwork belongs to its respective rights holders.

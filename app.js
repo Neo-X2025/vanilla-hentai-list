@@ -75,8 +75,10 @@ class ImageLoader {
         this._states = [];
         this._data = [];
         this._records = [];
+        this._priority = [];
         this._gen = 0;
         this._timer = this._frame = null;
+        this._wakeAt = Infinity;
         this._imageTimers = new Map();
         this._activeImages = new Map();
         this._restoreCache();
@@ -98,11 +100,14 @@ class ImageLoader {
         this._imageTimers.forEach(timer => clearTimeout(timer));
         this._imageTimers.clear();
         this._activeImages.clear();
+        this._hosts.forEach(host => { host.active = 0; });
         this._timer = this._frame = null;
+        this._wakeAt = Infinity;
         this._queue = [];
         this._data = data;
         this._states = data.map(() => "idle");
         this._records = data.map(entry => this._newRecord(entry.title));
+        this._priority = [];
     }
 
     _newRecord(title) {
@@ -113,7 +118,13 @@ class ImageLoader {
         const cached = this._cache.get(title);
         const image = cached && cached.expires > Date.now() ? { url: cached.url, provider: cached.provider || "cache" } : null;
         if (!image) this._cache.delete(title);
-        return { tasks, images: image ? [image] : [], seen: new Set(image ? [image.url] : []), tried: new Set(), hadMatch: !!image, errors: 0 };
+        const byURL = new Map();
+        if (image) byURL.set(image.url, image);
+        const known = typeof catalogueCovers !== "undefined" && catalogueCovers.get(title);
+        if (known) known.forEach(cover => {
+            byURL.set(cover.url, { url: cover.url, provider: new URL(cover.source).hostname, source: cover.source, credit: cover.credit });
+        });
+        return { tasks, images: [...byURL.values()], seen: new Set(byURL.keys()), tried: new Set(), hadMatch: byURL.size > 0, errors: 0 };
     }
 
     start() {
@@ -166,15 +177,9 @@ class ImageLoader {
     }
 
     reprioritize() {
-        this._sortQueue();
-        this._kick();
-    }
-
-    _sortQueue() {
         const center = window.scrollY + window.innerHeight / 2;
-        const scores = [];
-        this._queue.forEach(({ index }) => { scores[index] = this._priorityScore(index, center); });
-        this._queue.sort((a, b) => scores[b.index] - scores[a.index] || a.index - b.index);
+        this._priority = this._data.map((entry, index) => this._priorityScore(index, center));
+        this._kick();
     }
 
     _priorityScore(index, center) {
@@ -190,7 +195,7 @@ class ImageLoader {
         try {
             const name = new URL(url).hostname;
             if (!name) return null;
-            if (!this._hosts.has(name)) this._hosts.set(name, { failures: 0, pauseUntil: 0 });
+            if (!this._hosts.has(name)) this._hosts.set(name, { failures: 0, pauseUntil: 0, active: 0 });
             return this._hosts.get(name);
         } catch (error) { return null; }
     }
@@ -203,7 +208,15 @@ class ImageLoader {
     }
 
     _images(record) {
-        return record.images.filter(image => !record.tried.has(image.url) && !this._bad(image.url));
+        const images = record.images.filter(image => !record.tried.has(image.url) && !this._bad(image.url));
+        if (!images.some(image => image.deferred)) return images;
+        const now = Date.now();
+        const preferred = images.filter(image => !image.deferred);
+        const ready = preferred.some(image => {
+            const host = this._host(image.url);
+            return !host || host.pauseUntil <= now;
+        });
+        return ready ? preferred : images;
     }
 
     _interval(provider) {
@@ -216,33 +229,40 @@ class ImageLoader {
     }
 
     _kick() {
-        if (this._timer !== null || !this._queue.length) return;
-        let next = Infinity;
         const now = Date.now();
-        this._queue.forEach(({ index }) => {
-            if (this._states[index] !== "queued") return;
+        if (!this._queue.length || this._wakeAt <= now) return;
+        let next = Infinity;
+        const hasDownloadSlot = this._activeImages.size < ImageLoader.IMAGE_CONCURRENCY;
+        for (const { index } of this._queue) {
+            if (this._states[index] !== "queued") continue;
             const record = this._records[index];
+            if (record.tried.size >= ImageLoader.MAX_IMAGE_ATTEMPTS) { next = now; break; }
             const images = this._images(record);
-            if (record.tried.size < ImageLoader.MAX_IMAGE_ATTEMPTS) {
-                const ready = images.some(image => { const host = this._host(image.url); return !host || host.pauseUntil <= now; });
-                if (ready) {
-                    if (this._activeImages.size < ImageLoader.IMAGE_CONCURRENCY) next = now;
-                    return;
-                }
-                if (this._activeImages.size < ImageLoader.IMAGE_CONCURRENCY) images.forEach(image => {
-                    const host = this._host(image.url);
-                    next = Math.min(next, host ? host.pauseUntil : now);
-                });
+            let waitingForDownload = false;
+            for (const image of images) {
+                const host = this._host(image.url);
+                const readyAt = host ? Math.max(now, host.pauseUntil) : now;
+                if (readyAt === now) waitingForDownload = true;
+                if (hasDownloadSlot && (!host || host.active < ImageLoader.HOST_CONCURRENCY)) next = Math.min(next, readyAt);
             }
+            if (next === now) break;
+            if (waitingForDownload) continue;
             record.tasks.filter(task => !task.done).forEach(task => { next = Math.min(next, this._taskTime(task)); });
-            if ((!images.length || record.tried.size >= ImageLoader.MAX_IMAGE_ATTEMPTS) && record.tasks.every(task => task.done)) next = now;
-        });
-        if (Number.isFinite(next)) this._timer = setTimeout(() => this._process(), Math.min(60000, Math.max(0, next - now)));
+            if (!images.length && record.tasks.every(task => task.done)) { next = now; break; }
+            if (next <= now) break;
+        }
+        // An API response or a freed image slot can make work ready before a cooldown ends.
+        const wakeAt = Math.max(now, next);
+        if (wakeAt >= this._wakeAt) return;
+        clearTimeout(this._timer);
+        this._wakeAt = Math.min(wakeAt, now + 60000);
+        this._timer = setTimeout(() => this._process(), this._wakeAt - now);
     }
 
     _process() {
         this._timer = null;
-        this._sortQueue();
+        this._wakeAt = Infinity;
+        this._queue.sort((a, b) => this._priority[b.index] - this._priority[a.index] || a.index - b.index);
         const batches = {};
         ImageLoader.SOURCES.forEach(provider => { batches[provider] = []; });
         const now = Date.now();
@@ -251,9 +271,18 @@ class ImageLoader {
             const record = this._records[index];
             if (record.tried.size >= ImageLoader.MAX_IMAGE_ATTEMPTS) { this._fail(index, "Cover could not be downloaded"); continue; }
             const images = this._images(record);
-            const image = images.find(candidate => { const host = this._host(candidate.url); return !host || host.pauseUntil <= now; });
-            if (image) {
-                if (this._activeImages.size < ImageLoader.IMAGE_CONCURRENCY) this._applyImage(index, image);
+            const available = images.filter(candidate => {
+                const host = this._host(candidate.url);
+                return !host || host.pauseUntil <= now;
+            });
+            if (available.length) {
+                if (this._activeImages.size < ImageLoader.IMAGE_CONCURRENCY) {
+                    const image = available.find(candidate => {
+                        const host = this._host(candidate.url);
+                        return !host || host.active < ImageLoader.HOST_CONCURRENCY;
+                    });
+                    if (image) this._applyImage(index, image, image !== available[0]);
+                }
                 continue;
             }
             const task = record.tasks.find(candidate => !candidate.done && this._taskTime(candidate) <= now && batches[candidate.provider].length < ImageLoader.BATCH_SIZE);
@@ -389,13 +418,15 @@ class ImageLoader {
         if (spinner) { spinner.textContent = text; spinner.style.display = "flex"; }
     }
 
-    _applyImage(index, candidate) {
+    _applyImage(index, candidate, usingExtraSlot) {
         const img = document.getElementById(`img-${index}`);
         const spinner = document.getElementById(`spinner-${index}`);
         if (!img || !spinner) { this._states[index] = "error"; return; }
         const gen = this._gen;
         const title = this._data[index].title;
         const record = this._records[index];
+        const host = this._host(candidate.url);
+        if (host) host.active++;
         record.tried.add(candidate.url);
         this._states[index] = "loading";
         this._activeImages.set(index, img);
@@ -404,27 +435,29 @@ class ImageLoader {
             clearTimeout(this._imageTimers.get(index));
             this._imageTimers.delete(index);
             this._activeImages.delete(index);
+            if (host) host.active--;
             img.onload = img.onerror = null;
         };
-        const failed = () => {
-            if (this._gen !== gen) return;
-            cleanup();
-            const host = this._host(candidate.url);
-            if (host && ++host.failures >= 3) host.pauseUntil = Date.now() + ImageLoader.HOST_PAUSE;
-            this._badURLs.set(candidate.url, Date.now() + ImageLoader.BAD_CACHE_TTL);
-            while (this._badURLs.size > ImageLoader.BAD_CACHE_LIMIT) this._badURLs.delete(this._badURLs.keys().next().value);
-            this._cache.delete(title);
-            this._saveCache();
+        const retry = () => {
             img.removeAttribute("src");
             img.style.display = "none";
             this._setSpinner(index, "Trying another cover…");
             this._queueRecord(index);
         };
+        const failed = () => {
+            if (this._gen !== gen) return;
+            cleanup();
+            if (host && ++host.failures >= 3) host.pauseUntil = Date.now() + ImageLoader.HOST_PAUSE;
+            this._badURLs.set(candidate.url, Date.now() + ImageLoader.BAD_CACHE_TTL);
+            while (this._badURLs.size > ImageLoader.BAD_CACHE_LIMIT) this._badURLs.delete(this._badURLs.keys().next().value);
+            this._cache.delete(title);
+            this._saveCache();
+            retry();
+        };
         img.onload = () => {
             if (this._gen !== gen) return;
             if (!img.naturalWidth) { failed(); return; }
             cleanup();
-            const host = this._host(candidate.url);
             if (host) { host.failures = 0; host.pauseUntil = 0; }
             img.style.display = "block";
             spinner.style.display = "none";
@@ -435,11 +468,33 @@ class ImageLoader {
             while (this._cache.size > ImageLoader.CACHE_LIMIT) this._cache.delete(this._cache.keys().next().value);
             this._saveCache();
             const container = img.closest(".card-img-container");
-            if (container) container.style.backgroundColor = "transparent";
+            if (container) {
+                container.style.backgroundColor = "transparent";
+                if (candidate.credit && candidate.source) {
+                    const link = document.createElement("a");
+                    link.className = "cover-credit";
+                    link.href = candidate.source;
+                    link.textContent = candidate.credit;
+                    link.target = "_blank";
+                    link.rel = "noopener";
+                    link.onclick = event => event.stopPropagation();
+                    container.appendChild(link);
+                }
+            }
             this._kick();
         };
         img.onerror = failed;
-        this._imageTimers.set(index, setTimeout(failed, ImageLoader.IMAGE_TIMEOUT));
+        // An alternate filling a free slot can yield to the preferred cover.
+        const quickRetry = usingExtraSlot && !candidate.deferred;
+        const timeout = quickRetry ? () => {
+            if (this._gen !== gen) return;
+            cleanup();
+            candidate.deferred = true;
+            record.tried.delete(candidate.url);
+            retry();
+        } : failed;
+        const delay = quickRetry ? Math.min(ImageLoader.IMAGE_TIMEOUT, ImageLoader.EXTRA_SLOT_TIMEOUT) : ImageLoader.IMAGE_TIMEOUT;
+        this._imageTimers.set(index, setTimeout(timeout, delay));
         img.src = candidate.url;
     }
 }
@@ -451,9 +506,11 @@ ImageLoader.BATCH_SIZE = 10;
 ImageLoader.RATE_LIMIT_PAUSE = 60000;
 ImageLoader.SERVICE_PAUSE = 30000;
 ImageLoader.HOST_PAUSE = 30000;
-ImageLoader.IMAGE_CONCURRENCY = 6;
+ImageLoader.IMAGE_CONCURRENCY = 8;
+ImageLoader.HOST_CONCURRENCY = 6;
+ImageLoader.EXTRA_SLOT_TIMEOUT = 2000;
 ImageLoader.MAX_IMAGE_ATTEMPTS = 8;
-ImageLoader.CACHE_KEY = "vanilla-list:covers:v2";
+ImageLoader.CACHE_KEY = "vanilla-list:covers:v3";
 ImageLoader.CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
 ImageLoader.CACHE_LIMIT = 500;
 ImageLoader.BAD_CACHE_KEY = "vanilla-list:failed-covers:v1";

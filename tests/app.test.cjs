@@ -626,6 +626,23 @@ test('one API rate limit does not pause the other API', async t => {
     assert.equal(await page.evaluate(() => loader._cache.get('First').provider), 'shikimori');
 });
 
+test('a provider response wakes the queue before the other provider cooldown ends', async t => {
+    const page = await loaderPage(t);
+    await page.evaluate(() => {
+        ImageLoader.SOURCES = ['anilist', 'shikimori'];
+        ImageLoader.BATCH_SIZE = 1;
+        ImageLoader.REQUEST_TIMEOUT = 2000;
+        setApiHandler(async (variables, options, url) => {
+            if (url.includes('anilist')) return new Response('', { status: 429, headers: { 'Retry-After': '120' } });
+            await new Promise(resolve => setTimeout(resolve, 100));
+            return respondShikimori(variables);
+        });
+    });
+    await render(page, ['First', 'Second', 'Third']);
+    await page.waitForFunction(() => loader._states.every(state => state === 'done'), null, { timeout: 3000 });
+    assert.equal(await page.evaluate(() => fetchLog.filter(request => request.url.includes('anilist')).length), 1);
+});
+
 test('broken poster sizes fall through without repeating the metadata lookup', async t => {
     const page = await loaderPage(t);
     let failedRequests = 0;
@@ -757,7 +774,7 @@ test('scrolling reprioritizes queued covers ahead of distant background work', a
     assert.ok(await page.evaluate(() => Object.values(fetchLog[1].variables).includes('Entry 39')));
 });
 
-test('background downloads respect the concurrency cap', async t => {
+test('background downloads respect the per-host limit', async t => {
     const page = await loaderPage(t);
     const held = [];
     await page.route('https://covers.test/queued/**', route => { held.push(route); });
@@ -766,7 +783,7 @@ test('background downloads respect the concurrency cap', async t => {
         setApiHandler(variables => respond(variables, title => [{ coverImage: { large: `https://covers.test/queued/${encodeURIComponent(title)}.png` } }]));
     });
     await render(page, Array.from({ length: 12 }, (_, i) => `Entry ${i}`));
-    await page.waitForFunction(() => loader._activeImages.size === ImageLoader.IMAGE_CONCURRENCY);
+    await page.waitForFunction(() => loader._activeImages.size === ImageLoader.HOST_CONCURRENCY);
     for (let i = 0; i < 30 && held.length < 6; i++) await page.waitForTimeout(20);
     assert.equal(held.length, 6);
     const body = Buffer.from(pixel.split(',')[1], 'base64');
@@ -776,4 +793,55 @@ test('background downloads respect the concurrency cap', async t => {
     assert.equal(held.length, 12);
     await Promise.all(held.slice(6).map(route => route.fulfill({ contentType: 'image/png', body })));
     await loaded(page, 11);
+});
+
+test('verified covers fill download slots across hosts before making metadata requests', async t => {
+    const page = await loaderPage(t);
+    const held = [];
+    await page.route(/^https:\/\/(first|second)\.test\/cover\//, route => { held.push(route); });
+    const titles = Array.from({ length: 10 }, (_, i) => `Indexed ${i}`);
+    await page.evaluate(titles => {
+        ImageLoader.HOST_CONCURRENCY = 2;
+        ImageLoader.IMAGE_CONCURRENCY = 3;
+        ImageLoader.IMAGE_TIMEOUT = 3000;
+        titles.forEach(title => {
+            const covers = ['first.test', 'second.test'].map(host => ({ url: `https://${host}/cover/${encodeURIComponent(title)}.png`, source: `https://${host}/entry` }));
+            catalogueCovers.set(title, covers);
+        });
+    }, titles);
+    await render(page, titles);
+    await page.waitForFunction(() => loader._activeImages.size === 3);
+    for (let i = 0; i < 30 && held.length < 3; i++) await page.waitForTimeout(20);
+    assert.equal(held.length, 3);
+    assert.equal(held.filter(route => route.request().url().startsWith('https://first.test/')).length, 2);
+    assert.equal(held.filter(route => route.request().url().startsWith('https://second.test/')).length, 1);
+    assert.equal(await page.evaluate(() => fetchLog.length), 0);
+});
+
+test('a slow extra download yields to the preferred cover without blacklisting the URL', async t => {
+    const page = await loaderPage(t);
+    let extraRequests = 0;
+    await page.route('https://second.test/cover/**', () => { extraRequests++; });
+    const body = Buffer.from(pixel.split(',')[1], 'base64');
+    await page.route('https://first.test/cover/**', async route => {
+        await new Promise(resolve => setTimeout(resolve, 140));
+        await route.fulfill({ contentType: 'image/png', body });
+    });
+    const titles = ['Indexed First', 'Indexed Second'];
+    await page.evaluate(titles => {
+        ImageLoader.HOST_CONCURRENCY = 1;
+        ImageLoader.IMAGE_CONCURRENCY = 2;
+        ImageLoader.IMAGE_TIMEOUT = 1500;
+        ImageLoader.EXTRA_SLOT_TIMEOUT = 50;
+        titles.forEach(title => {
+            catalogueCovers.set(title, ['first.test', 'second.test'].map(host => ({
+                url: `https://${host}/cover/${encodeURIComponent(title)}.png`, source: `https://${host}/entry`,
+            })));
+        });
+    }, titles);
+    await render(page, titles);
+    await page.waitForFunction(() => loader._states.every(state => state === 'done'), null, { timeout: 3000 });
+    assert.equal(extraRequests, 1);
+    assert.equal(await page.evaluate(() => loader._badURLs.size), 0);
+    assert.equal(await page.evaluate(() => fetchLog.length), 0);
 });
